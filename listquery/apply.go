@@ -2,12 +2,12 @@ package listquery
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"net/url"
 	"reflect"
 	"sort"
@@ -229,14 +229,14 @@ func ListKeyset(ctx context.Context, db *gorm.DB, spec Spec, params url.Values, 
 		return "", err
 	}
 	// The model decides nullability; the rows read into out (possibly a DTO) carry the cursor values.
-	if _, err := sortFields(sch, q.Sorts); err != nil {
+	if _, err := sortFields(sch, q.Sorts, true); err != nil {
 		return "", err
 	}
 	outSch, err := parseSchema(db, out)
 	if err != nil {
 		return "", err
 	}
-	fields, err := sortFields(outSch, q.Sorts)
+	fields, err := sortFields(outSch, q.Sorts, false)
 	if err != nil {
 		return "", err
 	}
@@ -263,14 +263,14 @@ func ListKeyset(ctx context.Context, db *gorm.DB, spec Spec, params url.Values, 
 // sortFields finds the model field behind each sort column, to read cursor values from rows. Keyset
 // sort columns must be NOT NULL: a NULL never compares as before or after a cursor, so rows holding
 // one would be skipped, and databases put NULLs at different ends.
-func sortFields(sch *schema.Schema, sorts []Sort) ([]*schema.Field, error) {
+func sortFields(sch *schema.Schema, sorts []Sort, refuseNullable bool) ([]*schema.Field, error) {
 	fields := make([]*schema.Field, len(sorts))
 	for i, s := range sorts {
 		field := sch.LookUpField(s.Column)
 		if field == nil {
 			return nil, fmt.Errorf("listquery: sort column %q is not a field of %s", s.Column, sch.Name)
 		}
-		if nullable(field) {
+		if refuseNullable && nullable(field) {
 			return nil, fmt.Errorf("listquery: keyset sort column %q can be NULL; sort by NOT NULL columns", s.Column)
 		}
 		fields[i] = field
@@ -312,7 +312,7 @@ var errBadCursor = errors.New("not a cursor from this list")
 // fingerprint ties a cursor to the sort and filters it was made with: a cursor sent with another
 // orderby or other filters is refused instead of returning a page that is not a continuation.
 func (q *Query) fingerprint() string {
-	h := fnv.New64a()
+	h := sha256.New()
 	for _, s := range q.Sorts {
 		_, _ = fmt.Fprintf(h, "s|%s|%t;", s.Column, s.Desc)
 	}
@@ -322,7 +322,7 @@ func (q *Query) fingerprint() string {
 	}
 	sort.Strings(conds)
 	_, _ = h.Write([]byte(strings.Join(conds, ";")))
-	return strconv.FormatUint(h.Sum64(), 36)
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil)[:16])
 }
 
 type cursorBody struct {
@@ -366,7 +366,13 @@ func decodeCursor(cursor, fingerprint string, fields []*schema.Field) ([]any, er
 			return nil, invalid(ParamAfter, "%v", errBadCursor)
 		}
 		value := typed.Elem().Interface()
-		if tm, ok := value.(time.Time); ok {
+		switch tm := value.(type) {
+		case time.Time:
+			value = tm.UTC()
+		case *time.Time:
+			if tm == nil {
+				return nil, invalid(ParamAfter, "%v", errBadCursor)
+			}
 			value = tm.UTC()
 		}
 		values[i] = value

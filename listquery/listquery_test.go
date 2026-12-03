@@ -375,3 +375,22 @@ func TestListKeysetRefusesACursorFromAnotherSortOrFilter(t *testing.T) {
 		}
 	})
 }
+
+type itemOptionalTime struct {
+	ID        uint
+	CreatedAt *time.Time // a pointer in the DTO, NOT NULL in the model
+}
+
+func TestListKeysetAcceptsAPointerDTOFieldForANotNullColumn(t *testing.T) {
+	eachDB(t, 5, func(t *testing.T, db *gorm.DB) {
+		var first, rest []itemOptionalTime
+		next, err := listquery.ListKeyset(context.Background(), db.Model(&item{}), spec, params("size=3"), &first)
+		if err != nil || next == "" {
+			t.Fatalf("first page: next=%q err=%v", next, err)
+		}
+		if _, err := listquery.ListKeyset(context.Background(), db.Model(&item{}), spec,
+			params("size=3&after="+next), &rest); err != nil || len(rest) != 2 || rest[0].ID != 2 {
+			t.Fatalf("second page = %+v, err %v; want items 2 and 1", rest, err)
+		}
+	})
+}
