@@ -1,8 +1,10 @@
 package listquery
 
 import (
+	"database/sql"
 	"fmt"
 	"reflect"
+	"sort"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
@@ -42,7 +44,13 @@ func (s Spec) validate(sch *schema.Schema) error {
 		return fmt.Errorf("listquery: DefaultSort must end on a column unique on its own (the primary key, "+
 			"a `unique` field or a single-column unique index of %s); %q is not", sch.Name, tie)
 	}
-	for name, f := range s.Filters {
+	names := make([]string, 0, len(s.Filters))
+	for name := range s.Filters {
+		names = append(names, name)
+	}
+	sort.Strings(names) // the same error on every run when several filters are wrong
+	for _, name := range names {
+		f := s.Filters[name]
 		field := sch.LookUpField(f.Column)
 		if field == nil || isText(field.FieldType) {
 			continue
@@ -98,9 +106,11 @@ func uniqueOnItsOwn(sch *schema.Schema, column string) bool {
 	return false
 }
 
+var nullStringType = reflect.TypeOf(sql.NullString{})
+
 func isText(t reflect.Type) bool {
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	return t.Kind() == reflect.String
+	return t.Kind() == reflect.String || t == nullStringType
 }

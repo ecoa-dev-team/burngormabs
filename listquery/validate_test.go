@@ -2,6 +2,7 @@ package listquery_test
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
@@ -142,6 +143,31 @@ func TestParseReportsTheSameErrorEveryRun(t *testing.T) {
 		_, err := listquery.List(context.Background(), db, spec, params("eq__zzz=1&eq__aaa=1&eq__mmm=1"), &[]item{})
 		if err == nil || !strings.HasPrefix(err.Error(), "eq__aaa:") {
 			t.Fatalf("filters are read in name order, so eq__aaa is reported first; got %v", err)
+		}
+	}
+}
+
+type note struct {
+	ID    uint `gorm:"primaryKey"`
+	Body  sql.NullString
+	Count int
+}
+
+func TestValidateAllowsTextSearchOnNullStringAndReportsTheSameFilterEveryRun(t *testing.T) {
+	db := databases(t)["sqlite"]
+	s := endingOn("id")
+	s.Filters = map[string]listquery.Filter{"body": {Column: "body", Ops: []listquery.Op{listquery.Ilike}}}
+	if err := s.Validate(db, &note{}); err != nil {
+		t.Fatalf("sql.NullString is text: %v", err)
+	}
+	s.Filters = map[string]listquery.Filter{
+		"b_count": {Column: "count", Ops: []listquery.Op{listquery.Like}},
+		"a_count": {Column: "count", Ops: []listquery.Op{listquery.Ilike}},
+		"c_count": {Column: "count", Ops: []listquery.Op{listquery.Like}},
+	}
+	for range 50 {
+		if err := s.Validate(db, &note{}); err == nil || !strings.Contains(err.Error(), `filter "a_count"`) {
+			t.Fatalf("filters are checked in name order, so a_count is reported; got %v", err)
 		}
 	}
 }
