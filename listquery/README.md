@@ -16,7 +16,7 @@ var payoutPurposeList = listquery.Spec{
 		"finance_category": {Column: "finance_category", Ops: []listquery.Op{listquery.Eq, listquery.In}},
 	},
 	Sorts:       map[string]string{"code": "code", "updated_at": "updated_at"},
-	DefaultSort: []listquery.Sort{{Column: "code"}, {Column: "country"}}, // ends on a unique key
+	DefaultSort: []listquery.Sort{{Column: "code"}, {Column: "id"}}, // ends on a unique column
 	DefaultSize: 10,
 	MaxSize:     200,
 }
@@ -50,6 +50,8 @@ DTO as `out`; filters are typed from the model, and for `ListKeyset` the DTO mus
 - `page` from 1, `size` from 1 to `MaxSize`, offset at most 1,000,000; never silently replaced.
 - `orderby=name` or `orderby=-name` (descending), comma-separated; the default sort's last (unique)
   column is always appended so pages never overlap or skip rows.
+- That last column must be unique on its own, usually the `id` primary key. One column of a composite
+  key is not enough: give the table an `id`.
 - `like` / `ilike` match "contains"; `%` and `_` in the value are literal. `btwn=from,to` is
   from-inclusive, to-exclusive. `in` / `nin` take up to 200 comma-separated values.
 
