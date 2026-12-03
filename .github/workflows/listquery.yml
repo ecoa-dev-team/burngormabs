@@ -1,0 +1,45 @@
+# listquery is a nested module, so `go test ./...` at the repository root does not run it.
+name: listquery
+
+on:
+  pull_request:
+    paths: ["listquery/**", ".github/workflows/listquery.yml"]
+  push:
+    branches: [main]
+    paths: ["listquery/**", ".github/workflows/listquery.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: listquery
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: listquery
+          POSTGRES_PASSWORD: listquery
+          POSTGRES_DB: listquery
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U listquery"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: listquery/go.mod
+          cache-dependency-path: listquery/go.sum
+      - name: Test on SQLite and Postgres
+        env:
+          LISTQUERY_POSTGRES_DSN: host=localhost port=5432 user=listquery password=listquery dbname=listquery sslmode=disable
+        run: go test -race ./...
+      - name: Lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15.0
+          working-directory: listquery

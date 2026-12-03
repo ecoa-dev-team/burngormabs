@@ -193,6 +193,9 @@ func List(ctx context.Context, db *gorm.DB, spec Spec, params url.Values, out an
 	if err != nil {
 		return 0, err
 	}
+	if err := spec.validate(sch); err != nil {
+		return 0, err
+	}
 	if err := q.typeValues(sch); err != nil {
 		return 0, err
 	}
@@ -225,18 +228,19 @@ func ListKeyset(ctx context.Context, db *gorm.DB, spec Spec, params url.Values, 
 	if err != nil {
 		return "", err
 	}
-	if err := q.typeValues(sch); err != nil {
+	// The model decides nullability and uniqueness; the rows read into out (possibly a DTO) carry
+	// the cursor values.
+	if err := spec.validateKeyset(sch); err != nil {
 		return "", err
 	}
-	// The model decides nullability; the rows read into out (possibly a DTO) carry the cursor values.
-	if _, err := sortFields(sch, q.Sorts, true); err != nil {
+	if err := q.typeValues(sch); err != nil {
 		return "", err
 	}
 	outSch, err := parseSchema(db, out)
 	if err != nil {
 		return "", err
 	}
-	fields, err := sortFields(outSch, q.Sorts, false)
+	fields, err := sortFields(outSch, q.Sorts)
 	if err != nil {
 		return "", err
 	}
@@ -260,24 +264,20 @@ func ListKeyset(ctx context.Context, db *gorm.DB, spec Spec, params url.Values, 
 	return encodeCursor(ctx, rows.Index(q.Size-1), fingerprint, fields)
 }
 
-// sortFields finds the model field behind each sort column, to read cursor values from rows. Keyset
-// sort columns must be NOT NULL: a NULL never compares as before or after a cursor, so rows holding
-// one would be skipped, and databases put NULLs at different ends.
-func sortFields(sch *schema.Schema, sorts []Sort, refuseNullable bool) ([]*schema.Field, error) {
+// sortFields finds the field behind each sort column in out's schema, to read cursor values from rows.
+func sortFields(sch *schema.Schema, sorts []Sort) ([]*schema.Field, error) {
 	fields := make([]*schema.Field, len(sorts))
 	for i, s := range sorts {
 		field := sch.LookUpField(s.Column)
 		if field == nil {
 			return nil, fmt.Errorf("listquery: sort column %q is not a field of %s", s.Column, sch.Name)
 		}
-		if refuseNullable && nullable(field) {
-			return nil, fmt.Errorf("listquery: keyset sort column %q can be NULL; sort by NOT NULL columns", s.Column)
-		}
 		fields[i] = field
 	}
 	return fields, nil
 }
 
+// nullable reports a Go type that can hold NULL: a pointer, or sql.NullTime and the like.
 func nullable(field *schema.Field) bool {
 	t := field.FieldType
 	if t.Kind() == reflect.Pointer {
@@ -288,7 +288,9 @@ func nullable(field *schema.Field) bool {
 }
 
 // afterCondition is "the row comes after the cursor" for any mix of directions:
-// (c1 > v1) OR (c1 = v1 AND c2 > v2) OR ..., with < for descending columns.
+// (c1 > v1) OR (c1 = v1 AND c2 > v2) OR ..., with < for descending columns. The OR alone gives the
+// database no range to scan, so it is led by c1 >= v1 (<= when descending), which it implies and
+// which an index on the sort columns can seek to.
 func afterCondition(sorts []Sort, values []any) clause.Expression {
 	ors := make([]clause.Expression, 0, len(sorts))
 	for i, s := range sorts {
@@ -304,7 +306,15 @@ func afterCondition(sorts []Sort, values []any) clause.Expression {
 		}
 		ors = append(ors, clause.And(ands...))
 	}
-	return clause.Or(ors...)
+	if len(sorts) == 1 {
+		return ors[0]
+	}
+	lead := clause.Column{Name: sorts[0].Column}
+	var bound clause.Expression = clause.Gte{Column: lead, Value: values[0]}
+	if sorts[0].Desc {
+		bound = clause.Lte{Column: lead, Value: values[0]}
+	}
+	return clause.And(bound, clause.Or(ors...))
 }
 
 var errBadCursor = errors.New("not a cursor from this list")

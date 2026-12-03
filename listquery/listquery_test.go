@@ -16,12 +16,12 @@ import (
 )
 
 type item struct {
-	ID        uint   `gorm:"primaryKey"`
-	Status    string `gorm:"size:20"`
-	Name      string `gorm:"size:50"`
-	Secret    string `gorm:"size:50"`
-	Amount    int
-	CreatedAt time.Time
+	ID        uint      `gorm:"primaryKey"`
+	Status    string    `gorm:"size:20"`
+	Name      string    `gorm:"size:50"`
+	Secret    string    `gorm:"size:50"`
+	Amount    int       `gorm:"not null"`
+	CreatedAt time.Time `gorm:"not null"`
 	ClosedAt  *time.Time
 	Qty       int32
 }

@@ -21,6 +21,11 @@ var payoutPurposeList = listquery.Spec{
 	MaxSize:     200,
 }
 
+// At startup, so a bad spec stops the service instead of failing its first request:
+if err := payoutPurposeList.Validate(db, &models.PayoutPurpose{}); err != nil {
+	log.Fatal(err)
+}
+
 var purposes []models.PayoutPurpose
 base := db.Where("country = ?", country) // the endpoint's own scoping
 count, err := listquery.List(ctx, base, payoutPurposeList, ctx.Request.URL.Query(), &purposes)
@@ -31,7 +36,11 @@ if listquery.IsValidationError(err) {
 
 For tables that grow without limit (transactions, payouts, outbox), use `ListKeyset`: no count, and an
 `after` cursor (returned as the next cursor) instead of `page`, so each page costs the same however deep
-it is. Index the sort columns, and make them NOT NULL (a nullable keyset sort column is refused). The base
+it is. Index the sort columns (in the default sort's order and directions). Every column it can sort by
+must be NOT NULL in the database **and** marked so in the model (`gorm:"not null"`, or the primary key):
+a NULL never compares as before or after a cursor, so its rows would be skipped without an error.
+listquery reads the model, not the database, so a plain `time.Time` over a nullable column is refused
+until the model says `not null`. Check it at startup with `spec.ValidateKeyset(db, &Model{})`. The base
 query must not have its own `ORDER BY`; the cursor only works with the Spec's order.
 
 To read into a DTO, set the model on the base query (`db.Model(&models.Payout{})`) and pass a slice of the
@@ -50,10 +59,17 @@ DTO as `out`; filters are typed from the model, and for `ListKeyset` the DTO mus
 - `page` from 1, `size` from 1 to `MaxSize`, offset at most 1,000,000; never silently replaced.
 - `orderby=name` or `orderby=-name` (descending), comma-separated; the default sort's last (unique)
   column is always appended so pages never overlap or skip rows.
-- That last column must be unique on its own, usually the `id` primary key. One column of a composite
-  key is not enough: give the table an `id`.
-- `like` / `ilike` match "contains"; `%` and `_` in the value are literal. `btwn=from,to` is
-  from-inclusive, to-exclusive. `in` / `nin` take up to 200 comma-separated values.
+- That last column must be unique on its own: the model's only primary key (usually `id`), a `unique`
+  field, or the only field of a unique index. One column of a composite key is not enough: give the
+  table an `id`. A spec that breaks this is refused (by `Validate`, and by every `List` call).
+- `like` / `ilike` match "contains"; `%` and `_` in the value are literal. They are allowed only on
+  text fields. `btwn=from,to` is from-inclusive, to-exclusive. `in` / `nin` take up to 200
+  comma-separated values.
+- A date without a time is midnight UTC at the start of that day: `lte__created_at=2026-12-01` leaves
+  out the rest of 1 December. For whole days use `lt__created_at=2026-12-02`, or
+  `btwn__created_at=2026-12-01,2026-12-02`.
+- Filters are applied in parameter-name order, so the SQL and the first error reported are the same
+  on every request.
 
 ## Test
 

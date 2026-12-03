@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -150,12 +151,18 @@ func Parse(spec Spec, params url.Values) (*Query, error) {
 		return nil, err
 	}
 	q.After = strings.TrimSpace(params.Get(ParamAfter))
-	for name, values := range params {
+	// In name order, so the SQL and the first error reported are the same on every run.
+	names := make([]string, 0, len(params))
+	for name := range params {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
 		op, key, ok := strings.Cut(name, "__")
 		if !ok {
 			continue
 		}
-		cond, err := parseCondition(spec, name, Op(op), key, values)
+		cond, err := parseCondition(spec, name, Op(op), key, params[name])
 		if err != nil {
 			return nil, err
 		}
