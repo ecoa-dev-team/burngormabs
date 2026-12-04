@@ -60,7 +60,8 @@ What changes between the two ways below is only who writes the list of allowed f
 ### Built from the model and DTO: `SpecFrom`
 
 A new filter needs no change to the spec: a column is filterable and sortable as soon as it is both a
-model column and a field of the DTO the endpoint answers with.
+model column and a key of the JSON response the endpoint answers with. `SpecFrom` is for `List`: its
+sorts are not checked as NOT NULL, so `ListKeyset` refuses a spec built this way.
 
 ```go
 var payoutPurposeList, err = listquery.SpecFrom(db, &models.PayoutPurpose{}, models.PayoutPurposeDTO{},
@@ -71,25 +72,42 @@ var payoutPurposeList, err = listquery.SpecFrom(db, &models.PayoutPurpose{}, mod
 	})
 ```
 
-- **Only what the response shows.** A column the DTO leaves out (credentials, internal state) is never
-  filterable or sortable, so filtering cannot reveal anything a caller cannot already see. A field of
-  the DTO that is not a model column (computed, like a wallet label) is skipped.
-- **Matching.** A DTO field matches a column by its `listquery:"column"` tag, else its json name,
-  else its Go name; `listquery:"-"` (or `json:"-"`) leaves it out. Parameter names are the column
-  names: ``CountryISO string `json:"country_iso" listquery:"country"` `` is filtered as `eq__country`.
-- **Operations by type.**
+- **Only what the response shows.** A column the response leaves out (credentials, internal state) is
+  never filterable or sortable, so filtering cannot reveal anything a caller cannot already see. A key
+  that is not a model column (computed, like a wallet label) is skipped.
+- **Which keys.** The response's keys are worked out exactly as encoding/json writes them: `json:"-"`
+  leaves a field out (`json:"-,"` names it `-`); an embedded struct, or pointer to one, without a json
+  name has its fields promoted, while one with a json name is a nested object; of fields sharing a key
+  the shallowest wins, then the one named by a tag, and if several are left, none is written (so a
+  struct embedded twice at one depth writes none of its fields); a json name encoding/json rejects is
+  replaced by the Go name. A test checks this against `json.Marshal`. A DTO with its own `MarshalJSON` or `MarshalText` (including one
+  promoted from an embedded type such as `time.Time`, or a slice type) is refused: its output cannot
+  be known.
+- **Matching.** A key matches a column only when it is exactly the name of a column GORM reads
+  (not `gorm:"-"`, `"-:all"` or write-only `"<-"`), or through a
+  `listquery:"column"` tag, which must name a real column (a typo is an error). The Go field name is
+  never used: a field shown under its own key, such as a masked `AccountNumber` written as
+  `account_last4`, does not make `account_number` filterable. `listquery:"-"` opts a field out (it still
+  hides deeper fields of its key, as in the response). Parameter names are the column names:
+  ``CountryISO string `json:"country_iso" listquery:"country"` `` is filtered as `eq__country`.
+- **Operations by type.** The Go type decides, and when the model declares the database type
+  (`gorm:"type:..."`) that must agree: a `string` declared `uuid`, an enum or `inet` gets nothing, since
+  text operations would fail in the database.
 
   | Column type | Operations |
   |---|---|
-  | text (`string`, `sql.NullString`) | `eq`, `neq`, `in`, `nin`, `like`, `ilike` |
-  | numbers | `eq`, `neq`, `in`, `nin`, `gt`, `gte`, `lt`, `lte`, `btwn` |
-  | dates and times (`time.Time`, `sql.NullTime`) | `eq`, `gt`, `gte`, `lt`, `lte`, `btwn` |
+  | text (`string`, `sql.NullString`; declared varchar, char, text, citext, …) | `eq`, `neq`, `in`, `nin`, `like`, `ilike` |
+  | numbers (declared int, bigint, numeric, real, …) | `eq`, `neq`, `in`, `nin`, `gt`, `gte`, `lt`, `lte`, `btwn` |
+  | dates and times (`time.Time`, `sql.NullTime`; declared timestamp, date, …; values parsed and compared in UTC) | `eq`, `gt`, `gte`, `lt`, `lte`, `btwn` |
   | booleans | `eq` |
-  | JSON, arrays, maps, other structs | none: not filterable or sortable |
+  | anything else: JSON, arrays (`text[]`), maps, other structs, uuid, enums, a GORM serializer, any type with its own `driver.Valuer` or `GormDBDataType` | none: not filterable or sortable |
 
 - **Overrides** in `Defaults`: `Only` keeps just the listed columns, `Exclude` leaves columns out, and
   `Ops` narrows a column to some of the operations its type allows (an empty list makes it sortable
-  only). Naming a column the DTO does not show, or an operation its type does not allow, is an error.
+  only). Naming a column the response does not show, one its type makes neither filterable nor
+  sortable, one `Only`/`Exclude` leaves out (in `Ops`), or an operation its type does not allow, is an
+  error. Every `DefaultSort` column must be one the spec can sort by: the default order
+  cannot use a column the response leaves out.
 - **Everything else is unchanged:** column names come from the model, never the request; values are
   bound and typed; `size` is capped at `MaxSize`; the sort ends on a unique column; anything not
   allowed is a 400.
@@ -130,11 +148,17 @@ if err := payoutList.ValidateIndexes(db, "payouts", "purpose_code", "country"); 
 - requires every filter column, every sort column and the default sort's first column to be the first
   column of a valid index, or to follow only `scope` columns in one (`scope` is the columns the base
   query always fixes with equality);
+- requires a **btree** index for sorts and for range filters (`gt`, `gte`, `lt`, `lte`, `btwn`): it is
+  the only kind that returns rows in order or by range. An equality filter (`eq`, `in`) is also served
+  by a hash index. GIN, GiST, BRIN and other kinds are not counted;
 - ignores partial indexes (`WHERE ...`), which do not cover every row, and `INCLUDE` columns, which
-  are stored in an index but cannot be searched or sorted by; an expression column ends what an
-  index can serve;
-- refuses `like` and `ilike` filters: "contains" cannot use a btree index, so on a large table it
-  always reads every row;
+  are stored in an index but cannot be searched or sorted by; an expression column, or a column
+  indexed with a non-default operator class (`text_pattern_ops`) or another collation
+  (`COLLATE "C"`), ends what an index can serve, since plain comparisons and `ORDER BY` cannot use it;
+- refuses `like`, `ilike`, `neq` and `nin` filters: they match most of a table, so no index narrows
+  them and on a large table they read every row;
+- reads `table` as Postgres reads a name: it may be schema-qualified (`public.payouts`), and a
+  mixed-case name must be given in double quotes (`"Payouts"`);
 - works with any spec, including one from `SpecFrom`;
 - checks nothing on databases other than Postgres (SQLite in tests) and returns nil there.
 
@@ -147,6 +171,10 @@ if err := payoutList.ValidateIndexes(db, "payouts", "purpose_code", "country"); 
   are converted to the model field's type (times in UTC, numbers within the column's size, booleans) before
   use. Values are trimmed; `in`/`nin`/`btwn` values cannot be empty.
 - `page`, `size`, `orderby`, `after` and every filter may be given once.
+- A number must fit the column, not just the Go type: a Go `int` declared `integer` holds 32 bits, a
+  `uint` stops at the int64 maximum (databases have no unsigned 64-bit integer), `numeric(12,2)` holds
+  ten digits before the point, and `NaN` or infinities are refused. Anything else is a 400, never a
+  database error.
 - A cursor belongs to the sort and filters it was made with; sending it with others is a `ValidationError`.
 - `page` from 1, `size` from 1 to `MaxSize`, offset at most 1,000,000; never silently replaced.
 - `orderby=name` or `orderby=-name` (descending), comma-separated; the default sort's last (unique)
