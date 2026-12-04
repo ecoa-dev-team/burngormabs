@@ -51,21 +51,31 @@ func (s Spec) ValidateIndexes(db *gorm.DB, table string, scope ...string) error 
 	}
 
 	var problems []string
-	need := map[string]string{} // column -> what uses it
-	for name, f := range s.Filters {
+	need := map[string]string{} // column -> the first thing (in name order) that uses it
+	use := func(column, what string) {
+		if _, seen := need[column]; !seen {
+			need[column] = what
+		}
+	}
+	if len(s.DefaultSort) > 0 {
+		use(s.DefaultSort[0].Column, "the default sort")
+	}
+	for _, name := range keys(s.Filters) {
+		f := s.Filters[name]
+		textOnly := len(f.Ops) > 0
 		for _, op := range f.Ops {
 			if op == Like || op == Ilike {
 				problems = append(problems, fmt.Sprintf("filter %q allows %s, which cannot use an index", name, op))
-				break
+			} else {
+				textOnly = false
 			}
 		}
-		need[f.Column] = "filter " + name
+		if !textOnly { // a like/ilike-only filter is already refused above
+			use(f.Column, "filter "+name)
+		}
 	}
-	for name, column := range s.Sorts {
-		need[column] = "sort " + name
-	}
-	if len(s.DefaultSort) > 0 {
-		need[s.DefaultSort[0].Column] = "the default sort"
+	for _, name := range keys(s.Sorts) {
+		use(s.Sorts[name], "sort "+name)
 	}
 	for column, use := range need {
 		if !covered(column) {
@@ -83,8 +93,9 @@ func (s Spec) ValidateIndexes(db *gorm.DB, table string, scope ...string) error 
 	return errors.Join(errs...)
 }
 
-// indexColumns returns the columns of each valid, non-partial index of table, in index order. An
-// expression column ends an index's list: nothing after it can be used by position.
+// indexColumns returns the key columns of each valid, non-partial index of table, in index order.
+// INCLUDE columns are left out (they cannot be searched or sorted by), and an expression column ends
+// an index's list: nothing after it can be used by position.
 func indexColumns(db *gorm.DB, table string) ([][]string, error) {
 	type row struct {
 		Index  int64
@@ -96,6 +107,7 @@ func indexColumns(db *gorm.DB, table string) ([][]string, error) {
 		CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
 		LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum AND k.attnum > 0
 		WHERE i.indrelid = to_regclass(?) AND i.indisvalid AND i.indpred IS NULL
+			AND k.ord <= i.indnkeyatts
 		ORDER BY i.indexrelid, k.ord`, table).Scan(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("listquery: reading indexes of %s: %w", table, err)

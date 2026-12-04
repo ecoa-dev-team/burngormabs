@@ -218,6 +218,14 @@ func TestValidateIndexes(t *testing.T) {
 					t.Errorf("want %q, got %v", c.want, err)
 				}
 			}
+			// An INCLUDE column is stored in the index but cannot be searched or sorted by.
+			if err := db.Exec("CREATE INDEX idx_ledger_reference_incl ON ledgers (reference) INCLUDE (status)").Error; err != nil {
+				t.Fatal(err)
+			}
+			included := ledgerSpec(map[string]listquery.Filter{"status": {Column: "status", Ops: eq}}, nil)
+			if err := included.ValidateIndexes(db, "ledgers", "reference"); err == nil || !strings.Contains(err.Error(), `"status"`) {
+				t.Errorf("an INCLUDE column must not count as indexed, got %v", err)
+			}
 			if err := good.ValidateIndexes(db, "no_such_table"); err == nil {
 				t.Error("an unknown table must be refused")
 			}

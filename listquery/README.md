@@ -130,8 +130,9 @@ if err := payoutList.ValidateIndexes(db, "payouts", "purpose_code", "country"); 
 - requires every filter column, every sort column and the default sort's first column to be the first
   column of a valid index, or to follow only `scope` columns in one (`scope` is the columns the base
   query always fixes with equality);
-- ignores partial indexes (`WHERE ...`), which do not cover every row, and stops at an expression
-  column within an index;
+- ignores partial indexes (`WHERE ...`), which do not cover every row, and `INCLUDE` columns, which
+  are stored in an index but cannot be searched or sorted by; an expression column ends what an
+  index can serve;
 - refuses `like` and `ilike` filters: "contains" cannot use a btree index, so on a large table it
   always reads every row;
 - works with any spec, including one from `SpecFrom`;
