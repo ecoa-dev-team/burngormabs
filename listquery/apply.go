@@ -78,8 +78,8 @@ var (
 
 // typedValue converts raw to the field's Go type, refusing a value its column cannot hold: numbers
 // are bounded by the Go type and by the declared column type (a Go int stored as integer holds 32 bits;
-// databases have no unsigned 64-bit integer, so a uint stops at the int64 maximum; numeric(p,s) holds
-// p-s digits before the point), and NaN and infinities are refused.
+// a uint stops at the signed maximum unless the column is declared unsigned, as only MySQL allows;
+// numeric(p,s) holds p-s digits before the point), and NaN and infinities are refused.
 func typedValue(field *schema.Field, raw string) (any, error) {
 	t := field.FieldType
 	if t.Kind() == reflect.Pointer {
@@ -102,7 +102,11 @@ func typedValue(field *schema.Field, raw string) (any, error) {
 		}
 		return v, withinDecimalInt(field, magnitude(v))
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		v, err := strconv.ParseUint(raw, 10, min(t.Bits(), declaredIntBits(field)-1))
+		bits := declaredIntBits(field)
+		if !strings.Contains(declaredDBType(field), "unsigned") {
+			bits-- // a signed column (Postgres has no unsigned ones) holds one bit less
+		}
+		v, err := strconv.ParseUint(raw, 10, min(t.Bits(), bits))
 		if err != nil {
 			return nil, err
 		}

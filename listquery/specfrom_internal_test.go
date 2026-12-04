@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"gorm.io/gorm/schema"
 )
 
 type jfInner struct {
@@ -97,5 +99,18 @@ func TestJSONFieldsMatchEncodingJSON(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Errorf("%T: jsonFields %v, json.Marshal writes %v", v, got, want)
 		}
+	}
+}
+
+func TestTypedValueHonoursADeclaredUnsignedColumn(t *testing.T) {
+	uintType := reflect.TypeOf(uint64(0))
+	unsigned := &schema.Field{FieldType: uintType, DataType: "bigint unsigned",
+		TagSettings: map[string]string{"TYPE": "bigint unsigned"}}
+	if _, err := typedValue(unsigned, "18446744073709551615"); err != nil {
+		t.Errorf("a bigint unsigned column holds the uint64 maximum: %v", err)
+	}
+	signed := &schema.Field{FieldType: uintType, DataType: "uint", TagSettings: map[string]string{}}
+	if _, err := typedValue(signed, "18446744073709551615"); err == nil {
+		t.Error("an untagged uint column (bigint on Postgres) stops at the int64 maximum")
 	}
 }
