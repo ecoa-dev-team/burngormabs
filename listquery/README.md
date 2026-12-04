@@ -46,6 +46,97 @@ query must not have its own `ORDER BY`; the cursor only works with the Spec's or
 To read into a DTO, set the model on the base query (`db.Model(&models.Payout{})`) and pass a slice of the
 DTO as `out`; filters are typed from the model, and for `ListKeyset` the DTO must include the sort columns.
 
+## Choosing a spec
+
+Every list needs a spec. There is no open mode: without one, or with an invalid one, `List` returns an
+error and `Validate` stops the service at startup. A filter or sort a spec does not list is a 400.
+What changes between the two ways below is only who writes the list of allowed filters.
+
+| Table | Spec | Filters decided by | Check at startup |
+|---|---|---|---|
+| Stays small (purposes, audits, configs, uploads) | `SpecFrom(db, &Model{}, DTO{}, Defaults{...})` | the model and the response DTO | `SpecFrom` validates it |
+| Grows without limit (payouts, transactions, outbox) | a hand-written `Spec{...}`, usually with `ListKeyset` | you, column by column | `Validate` (or `ValidateKeyset`) **and** `ValidateIndexes` |
+
+### Built from the model and DTO: `SpecFrom`
+
+A new filter needs no change to the spec: a column is filterable and sortable as soon as it is both a
+model column and a field of the DTO the endpoint answers with.
+
+```go
+var payoutPurposeList, err = listquery.SpecFrom(db, &models.PayoutPurpose{}, models.PayoutPurposeDTO{},
+	listquery.Defaults{
+		DefaultSort: []listquery.Sort{{Column: "country"}, {Column: "code"}, {Column: "id"}},
+		DefaultSize: 10,
+		MaxSize:     200,
+	})
+```
+
+- **Only what the response shows.** A column the DTO leaves out (credentials, internal state) is never
+  filterable or sortable, so filtering cannot reveal anything a caller cannot already see. A field of
+  the DTO that is not a model column (computed, like a wallet label) is skipped.
+- **Matching.** A DTO field matches a column by its `listquery:"column"` tag, else its json name,
+  else its Go name; `listquery:"-"` (or `json:"-"`) leaves it out. Parameter names are the column
+  names: ``CountryISO string `json:"country_iso" listquery:"country"` `` is filtered as `eq__country`.
+- **Operations by type.**
+
+  | Column type | Operations |
+  |---|---|
+  | text (`string`, `sql.NullString`) | `eq`, `neq`, `in`, `nin`, `like`, `ilike` |
+  | numbers | `eq`, `neq`, `in`, `nin`, `gt`, `gte`, `lt`, `lte`, `btwn` |
+  | dates and times (`time.Time`, `sql.NullTime`) | `eq`, `gt`, `gte`, `lt`, `lte`, `btwn` |
+  | booleans | `eq` |
+  | JSON, arrays, maps, other structs | none: not filterable or sortable |
+
+- **Overrides** in `Defaults`: `Only` keeps just the listed columns, `Exclude` leaves columns out, and
+  `Ops` narrows a column to some of the operations its type allows (an empty list makes it sortable
+  only). Naming a column the DTO does not show, or an operation its type does not allow, is an error.
+- **Everything else is unchanged:** column names come from the model, never the request; values are
+  bound and typed; `size` is capped at `MaxSize`; the sort ends on a unique column; anything not
+  allowed is a 400.
+- **For reviewers:** adding a field to a DTO makes it filterable and sortable from that day. That is
+  the point, but it means a DTO change is also a change to what a list can be filtered by.
+
+Why only for small tables: a caller can filter or sort by any shown column, indexed or not. On a
+table of a few hundred rows that costs nothing; on a table of millions it reads the whole table.
+
+### Written by hand, with an index check: large tables
+
+For large tables write the spec by hand, allowing only columns the indexes serve, and check it
+against the real indexes at startup:
+
+```go
+var payoutList = listquery.Spec{
+	Filters: map[string]listquery.Filter{
+		"status":           {Column: "status", Ops: []listquery.Op{listquery.Eq, listquery.In}},
+		"provider_receipt": {Column: "provider_receipt", Ops: []listquery.Op{listquery.Eq}},
+	},
+	Sorts:       map[string]string{"created_at": "created_at"},
+	DefaultSort: []listquery.Sort{{Column: "created_at", Desc: true}, {Column: "id", Desc: true}},
+	DefaultSize: 50,
+	MaxSize:     200,
+}
+
+// The base query always fixes purpose_code and country, so an index on
+// (purpose_code, country, created_at) serves a sort by created_at.
+if err := payoutList.ValidateIndexes(db, "payouts", "purpose_code", "country"); err != nil {
+	log.Fatal(err) // e.g. sort created_at: no index of payouts starts with "created_at"
+}
+```
+
+`ValidateIndexes(db, table, scope...)`:
+
+- reads the indexes Postgres really has (from its catalog), not the model's tags, so it also sees
+  indexes created by migrations;
+- requires every filter column, every sort column and the default sort's first column to be the first
+  column of a valid index, or to follow only `scope` columns in one (`scope` is the columns the base
+  query always fixes with equality);
+- ignores partial indexes (`WHERE ...`), which do not cover every row, and stops at an expression
+  column within an index;
+- refuses `like` and `ilike` filters: "contains" cannot use a btree index, so on a large table it
+  always reads every row;
+- works with any spec, including one from `SpecFrom`;
+- checks nothing on databases other than Postgres (SQLite in tests) and returns nil there.
+
 ## Rules
 
 - Only filters and sorts in the `Spec` are accepted; anything else with `__`, an unknown `orderby`, or an
