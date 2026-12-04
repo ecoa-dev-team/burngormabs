@@ -109,6 +109,14 @@ func TestTypedValueHonoursADeclaredUnsignedColumn(t *testing.T) {
 	if _, err := typedValue(unsigned, "18446744073709551615"); err != nil {
 		t.Errorf("a bigint unsigned column holds the uint64 maximum: %v", err)
 	}
+	small := &schema.Field{FieldType: uintType, DataType: "int unsigned",
+		TagSettings: map[string]string{"TYPE": "int unsigned"}}
+	if _, err := typedValue(small, "4294967295"); err != nil {
+		t.Errorf("an int unsigned column holds 2^32-1: %v", err)
+	}
+	if _, err := typedValue(small, "4294967296"); err == nil {
+		t.Error("an int unsigned column stops at 2^32-1")
+	}
 	signed := &schema.Field{FieldType: uintType, DataType: "uint", TagSettings: map[string]string{}}
 	if _, err := typedValue(signed, "18446744073709551615"); err == nil {
 		t.Error("an untagged uint column (bigint on Postgres) stops at the int64 maximum")
