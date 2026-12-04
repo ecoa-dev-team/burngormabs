@@ -62,12 +62,15 @@ func (s Spec) ValidateIndexes(db *gorm.DB, table string, scope ...string) error 
 	}
 	for _, name := range keys(s.Filters) {
 		f := s.Filters[name]
-		textOnly := len(f.Ops) > 0
+		textOnly, reported := len(f.Ops) > 0, false
 		for _, op := range f.Ops {
-			if op == Like || op == Ilike {
-				problems = append(problems, fmt.Sprintf("filter %q allows %s, which cannot use an index", name, op))
-			} else {
+			if op != Like && op != Ilike {
 				textOnly = false
+				continue
+			}
+			if !reported {
+				problems = append(problems, fmt.Sprintf("filter %q allows %s, which cannot use an index", name, op))
+				reported = true
 			}
 		}
 		if !textOnly { // a like/ilike-only filter is already refused above
@@ -77,9 +80,9 @@ func (s Spec) ValidateIndexes(db *gorm.DB, table string, scope ...string) error 
 	for _, name := range keys(s.Sorts) {
 		use(s.Sorts[name], "sort "+name)
 	}
-	for column, use := range need {
+	for column, what := range need {
 		if !covered(column) {
-			problems = append(problems, fmt.Sprintf("%s: no index of %s starts with %q", use, table, column))
+			problems = append(problems, fmt.Sprintf("%s: no index of %s starts with %q", what, table, column))
 		}
 	}
 	if len(problems) == 0 {
