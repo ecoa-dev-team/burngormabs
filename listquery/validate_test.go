@@ -43,11 +43,11 @@ func TestValidateDefaultSortMustEndOnAColumnUniqueOnItsOwn(t *testing.T) {
 		}
 	}
 	for _, column := range []string{"country", "updated_at", "missing"} {
-		if err := endingOn(column).Validate(db, &purpose{}); err == nil {
+		if err := endingOn(column).Validate(db, &purpose{}); err == nil || !strings.Contains(err.Error(), "unique on its own") {
 			t.Errorf("%s is not unique on its own, but was accepted", column)
 		}
 	}
-	if err := endingOn("country").Validate(db, &keyed{}); err == nil {
+	if err := endingOn("country").Validate(db, &keyed{}); err == nil || !strings.Contains(err.Error(), "unique on its own") {
 		t.Error("one column of a composite primary key was accepted")
 	}
 	if err := spec.Validate(db, &item{}); err != nil {
@@ -96,7 +96,7 @@ func TestKeysetRefusesAPlainGoTypeOverANullableColumn(t *testing.T) {
 	s.Filters = nil
 	s.Sorts = map[string]string{"sent_at": "sent_at"}
 	s.DefaultSort = []listquery.Sort{{Column: "id"}}
-	if err := s.ValidateKeyset(db, &plainTime{}); err == nil {
+	if err := s.ValidateKeyset(db, &plainTime{}); err == nil || !strings.Contains(err.Error(), "can be NULL") {
 		t.Fatal("sent_at is not marked not null, but was accepted for keyset")
 	}
 	_, err := listquery.ListKeyset(context.Background(), db, s, params("orderby=sent_at"), &[]plainTime{})

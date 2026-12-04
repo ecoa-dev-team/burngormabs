@@ -3,11 +3,13 @@ package listquery
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"reflect"
 	"sort"
@@ -56,7 +58,7 @@ func (q *Query) typeValues(sch *schema.Schema) error {
 		}
 		typed := make([]any, len(c.values))
 		for j, raw := range c.values {
-			v, err := typedValue(field.FieldType, raw)
+			v, err := typedValue(field, raw)
 			if err != nil {
 				return invalid(string(c.op)+"__"+c.param, "%q is not a valid %s", raw, friendlyType(field.FieldType))
 			}
@@ -69,13 +71,21 @@ func (q *Query) typeValues(sch *schema.Schema) error {
 
 var timeLayouts = []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02"}
 
-var timeType = reflect.TypeOf(time.Time{})
+var (
+	timeType     = reflect.TypeOf(time.Time{})
+	nullTimeType = reflect.TypeOf(sql.NullTime{})
+)
 
-func typedValue(t reflect.Type, raw string) (any, error) {
+// typedValue converts raw to the field's Go type, refusing a value its column cannot hold: numbers
+// are bounded by the Go type and by the declared column type (a Go int stored as integer holds 32 bits;
+// a uint stops at the signed maximum unless the column is declared unsigned, as only MySQL allows;
+// numeric(p,s) holds p-s digits before the point), and NaN and infinities are refused.
+func typedValue(field *schema.Field, raw string) (any, error) {
+	t := field.FieldType
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	if t == timeType {
+	if t == timeType || t == nullTimeType {
 		for _, layout := range timeLayouts {
 			if v, err := time.Parse(layout, raw); err == nil {
 				// UTC, so it compares the same way whatever offset the caller wrote, on every database.
@@ -86,11 +96,27 @@ func typedValue(t reflect.Type, raw string) (any, error) {
 	}
 	switch t.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.ParseInt(raw, 10, t.Bits()) // a value the column cannot hold is a 400
+		v, err := strconv.ParseInt(raw, 10, min(t.Bits(), declaredIntBits(field)))
+		if err != nil {
+			return nil, err
+		}
+		return v, withinDecimalInt(field, magnitude(v))
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return strconv.ParseUint(raw, 10, t.Bits())
+		bits := declaredIntBits(field)
+		if !strings.Contains(declaredDBType(field), "unsigned") {
+			bits-- // a signed column (Postgres has no unsigned ones) holds one bit less
+		}
+		v, err := strconv.ParseUint(raw, 10, min(t.Bits(), bits))
+		if err != nil {
+			return nil, err
+		}
+		return v, withinDecimalInt(field, v)
 	case reflect.Float32, reflect.Float64:
-		return strconv.ParseFloat(raw, t.Bits())
+		v, err := strconv.ParseFloat(raw, t.Bits())
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, errBadValue
+		}
+		return v, withinDecimal(field, v)
 	case reflect.Bool:
 		return strconv.ParseBool(raw)
 	default:
@@ -98,12 +124,97 @@ func typedValue(t reflect.Type, raw string) (any, error) {
 	}
 }
 
+// declaredIntBits is the size of a declared integer column type; 64 when none is declared.
+func declaredIntBits(field *schema.Field) int {
+	switch declaredBase(declaredDBType(field)) {
+	case "tinyint":
+		return 8
+	case "smallint", "int2", "smallserial":
+		return 16
+	case "int", "integer", "int4", "serial", "mediumint":
+		return 32
+	default:
+		return 64
+	}
+}
+
+// withinDecimal refuses a value too large for a declared numeric(p,s) or decimal(p,s) column.
+// declaredDBType is the database type the model declares for a column, lower-cased: its type tag, or
+// a type GORM took from the field's type (GormDataType). It is "" when GORM chose the type from the Go
+// kind alone; GORM then reports a generic name ("int", "string") that must not be read as a declared
+// type ("int" is 32 bits in SQL, but an untagged Go int is a 64-bit column).
+func declaredDBType(field *schema.Field) string {
+	dataType := strings.ToLower(strings.TrimSpace(string(field.DataType)))
+	if field.TagSettings["TYPE"] == "" {
+		switch schema.DataType(dataType) {
+		case "", schema.String, schema.Int, schema.Uint, schema.Float, schema.Bool, schema.Time, schema.Bytes:
+			return ""
+		}
+	}
+	return dataType
+}
+
+// decimalDigits is how many digits a declared numeric(p,s) or decimal(p,s) column holds before the
+// point (p-s); ok is false when the column has no such bound.
+func decimalDigits(field *schema.Field) (digits int, ok bool) {
+	dataType := declaredDBType(field)
+	base := declaredBase(dataType)
+	if base != "numeric" && base != "decimal" {
+		return 0, false
+	}
+	open := strings.Index(dataType, "(")
+	end := strings.Index(dataType, ")")
+	if open < 0 || end < open {
+		return 0, false // no precision: unbounded
+	}
+	precision, scale, _ := strings.Cut(dataType[open+1:end], ",")
+	p, err := strconv.Atoi(strings.TrimSpace(precision))
+	if err != nil {
+		return 0, false
+	}
+	s, _ := strconv.Atoi(strings.TrimSpace(scale))
+	return p - s, true
+}
+
+// withinDecimal refuses a float too large for a declared numeric(p,s) or decimal(p,s) column.
+func withinDecimal(field *schema.Field, v float64) error {
+	if digits, ok := decimalDigits(field); ok && math.Abs(v) >= math.Pow10(digits) {
+		return errBadValue
+	}
+	return nil
+}
+
+// withinDecimalInt is withinDecimal for whole numbers, compared exactly (a float64 cannot hold every
+// 64-bit integer). magnitude is the value without its sign.
+func withinDecimalInt(field *schema.Field, magnitude uint64) error {
+	digits, ok := decimalDigits(field)
+	if !ok || digits >= 20 { // 10^20 is above every uint64
+		return nil
+	}
+	limit := uint64(1)
+	for range max(digits, 0) {
+		limit *= 10
+	}
+	if digits < 0 || magnitude >= limit {
+		return errBadValue
+	}
+	return nil
+}
+
+// magnitude is |v| as a uint64, exact for math.MinInt64 too.
+func magnitude(v int64) uint64 {
+	if v < 0 {
+		return uint64(^v) + 1
+	}
+	return uint64(v)
+}
+
 // friendlyType names a field type for API clients.
 func friendlyType(t reflect.Type) string {
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	if t == timeType {
+	if t == timeType || t == nullTimeType {
 		return "date/time (RFC 3339 or YYYY-MM-DD)"
 	}
 	switch t.Kind() {
@@ -111,7 +222,7 @@ func friendlyType(t reflect.Type) string {
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return "whole number in range"
 	case reflect.Float32, reflect.Float64:
-		return "number"
+		return "number in range"
 	case reflect.Bool:
 		return "true/false"
 	default:
